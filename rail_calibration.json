@@ -1,0 +1,74 @@
+{
+  "top_left": {
+    "start_x": 121,
+    "start_y": 82,
+    "end_x": 647,
+    "end_y": 82
+  },
+  "top_right": {
+    "start_x": 729,
+    "start_y": 82,
+    "end_x": 1253,
+    "end_y": 82
+  },
+  "bottom_left": {
+    "start_x": 124,
+    "start_y": 679,
+    "end_x": 647,
+    "end_y": 679
+  },
+  "bottom_right": {
+    "start_x": 731,
+    "start_y": 679,
+    "end_x": 1253,
+    "end_y": 679
+  },
+  "left_vertical": {
+    "start_x": 83,
+    "start_y": 126,
+    "end_x": 83,
+    "end_y": 633
+  },
+  "right_vertical": {
+    "start_x": 1293,
+    "start_y": 126,
+    "end_x": 1293,
+    "end_y": 632
+  },
+  "pocket_top_left": {
+    "start_x": 83,
+    "start_y": 126,
+    "end_x": 121,
+    "end_y": 82
+  },
+  "pocket_top_middle": {
+    "start_x": 647,
+    "start_y": 82,
+    "end_x": 729,
+    "end_y": 82
+  },
+  "pocket_top_right": {
+    "start_x": 1253,
+    "start_y": 82,
+    "end_x": 1293,
+    "end_y": 126
+  },
+  "pocket_bottom_right": {
+    "start_x": 1253,
+    "start_y": 679,
+    "end_x": 1293,
+    "end_y": 632
+  },
+  "pocket_bottom_middle": {
+    "start_x": 732,
+    "start_y": 679,
+    "end_x": 646,
+    "end_y": 679
+  },
+  "pocket_bottom_left": {
+    "start_x": 83,
+    "start_y": 633,
+    "end_x": 124,
+    "end_y": 679
+  }
+}
