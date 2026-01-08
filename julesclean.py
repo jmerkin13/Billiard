@@ -3,11 +3,11 @@ import numpy as np
 import mss
 import time
 import traceback
-import json
-import os
-from pynput import keyboard
-from collections import namedtuple
 import math
+from pynput import keyboard
+
+# Shared Utilities
+import pool_utils
 
 # --- Configuration ---
 MONITOR = {"top": 75, "left": 2151, "width": 1380, "height": 750}
@@ -17,9 +17,9 @@ TARGET_FPS = 45
 FRAME_TIME = 1.0 / TARGET_FPS
 
 # --- Ball and Bounce Settings ---
-BALL_RADIUS = 18
+BALL_RADIUS = pool_utils.BALL_RADIUS
 MAX_BOUNCES = 2
-POCKET_THRESHOLD = 9  # Pixels from any rail endpoint to count as pocket
+POCKET_THRESHOLD = 9
 
 # --- HSV Color Ranges ---
 # Ghostball (Pink)
@@ -38,137 +38,15 @@ UPPER_PURPLE = np.array([180, 255, 219])
 ROI_RADIUS = 70
 MIN_PIXELS = 20
 
-# --- Named Tuples for Rail Data ---
-Rail = namedtuple('Rail', ['start', 'end'])
-BounceRail = namedtuple('BounceRail', ['start', 'end', 'normal'])
-BounceInfo = namedtuple('BounceInfo', ['point', 'incident_angle', 'rail_idx'])
-
 # --- Global Rail Storage ---
 RAILS_LIST = []        # Visual only
 BOUNCE_RAILS = []      # Physics collision
 NON_BOUNCE_RAILS = []  # Pockets
 POCKET_ENDPOINTS = []  # Cached endpoints
 
-# --- Rail Names ---
 RAIL_NAMES = ["top_left", "top_right", "bottom_left", "bottom_right", "left", "right"]
 
-
-# ---------------- Configuration Loader ---------------- #
-
-def load_rail_config():
-    global RAILS_LIST, BOUNCE_RAILS, NON_BOUNCE_RAILS, POCKET_ENDPOINTS
-
-    if not os.path.exists(CONFIG_FILE):
-        print(f"WARNING: {CONFIG_FILE} not found. Using empty rail lists.")
-        return
-
-    try:
-        with open(CONFIG_FILE, 'r') as f:
-            data = json.load(f)
-
-        RAILS_LIST.clear()
-        BOUNCE_RAILS.clear()
-        NON_BOUNCE_RAILS.clear()
-        POCKET_ENDPOINTS.clear()
-
-        def get_pts(item):
-            return ((item["start_x"], item["start_y"]), (item["end_x"], item["end_y"]))
-
-        EDGE_NORMALS = {
-            "top": (0, 1),
-            "bottom": (0, -1),
-            "left": (1, 0),
-            "right": (-1, 0)
-        }
-
-        standard_keys = ["top_left", "top_right", "bottom_left", "bottom_right", "left_vertical", "right_vertical"]
-
-        for key in standard_keys:
-            if key not in data:
-                continue
-
-            pts = get_pts(data[key])
-            start, end = pts
-            RAILS_LIST.append(Rail(start=start, end=end))
-
-            for edge, normal in EDGE_NORMALS.items():
-                if key.startswith(edge):
-                    nx, ny = normal
-                    phy_start = (start[0] + nx * BALL_RADIUS, start[1] + ny * BALL_RADIUS)
-                    phy_end = (end[0] + nx * BALL_RADIUS, end[1] + ny * BALL_RADIUS)
-                    BOUNCE_RAILS.append(BounceRail(start=phy_start, end=phy_end, normal=normal))
-                    break
-
-        for key, value in data.items():
-            if key.startswith("pocket_"):
-                pts = get_pts(value)
-                NON_BOUNCE_RAILS.append(Rail(start=pts[0], end=pts[1]))
-
-        all_endpoints = set()
-        for rail in RAILS_LIST:
-            all_endpoints.add(rail.start)
-            all_endpoints.add(rail.end)
-        for pocket in NON_BOUNCE_RAILS:
-            all_endpoints.add(pocket.start)
-            all_endpoints.add(pocket.end)
-        POCKET_ENDPOINTS.extend(all_endpoints)
-
-        print(f"Loaded Config: {len(RAILS_LIST)} Standard Rails, {len(NON_BOUNCE_RAILS)} Pockets.")
-
-    except Exception as e:
-        print(f"Error loading config file: {e}")
-        traceback.print_exc()
-
-
 # ---------------- Detection ---------------- #
-
-def detect_ghostball(hsv_image, mask_pink):
-    """Detects the target ghostball (Pink)."""
-    cv2.inRange(hsv_image, LOWER_PINK, UPPER_PINK, dst=mask_pink)
-    contours, _ = cv2.findContours(mask_pink, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
-        return None
-    c = max(contours, key=cv2.contourArea)
-    M = cv2.moments(c)
-    if M["m00"] == 0:
-        return None
-    return (int(M["m10"] / M["m00"]), int(M["m01"] / M["m00"]))
-
-def detect_cueball(hsv_image, mask_purple):
-    """Detects the cueball using the Purple mask."""
-    cv2.inRange(hsv_image, LOWER_PURPLE, UPPER_PURPLE, dst=mask_purple)
-    contours, _ = cv2.findContours(mask_purple, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
-        return None
-    c = max(contours, key=cv2.contourArea)
-    M = cv2.moments(c)
-    if M["m00"] == 0:
-        return None
-    return (int(M["m10"] / M["m00"]), int(M["m01"] / M["m00"]))
-
-def get_circular_roi(image, center, radius, roi_buffer, mask_circle):
-    cx, cy = center
-    h, w = image.shape[:2]
-
-    x0 = max(0, cx - radius)
-    y0 = max(0, cy - radius)
-    x1 = min(w, cx + radius)
-    y1 = min(h, cy + radius)
-
-    rw, rh = x1 - x0, y1 - y0
-    if rw <= 0 or rh <= 0:
-        return None, None
-
-    roi = roi_buffer[:rh, :rw]
-    mask = mask_circle[:rh, :rw]
-
-    roi[:] = image[y0:y1, x0:x1]
-    mask[:] = 0
-    cv2.circle(mask, (cx - x0, cy - y0), radius, 255, -1)
-    cv2.bitwise_and(roi, roi, dst=roi, mask=mask)
-
-    return roi, (x0, y0, rw, rh)
-
 
 def detect_aim_direction_fitline(image_roi, roi_rect, ghostball_center, hsv_roi, mask_white):
     """Calculates direction based on white aim lines near the ghostball."""
@@ -203,144 +81,139 @@ def detect_aim_direction_fitline(image_roi, roi_rect, ghostball_center, hsv_roi,
     return None if mag == 0 else (vx / mag, vy / mag)
 
 
-# ---------------- Geometry ---------------- #
+# ---------------- Geometry & Physics ---------------- #
 
-def get_distance_sq_to_segment(point, start, end):
-    """Calculates squared distance from point to line segment."""
-    px, py = point
-    x1, y1 = start
-    x2, y2 = end
-    dx, dy = x2 - x1, y2 - y1
-    if dx == 0 and dy == 0:
-        return (px - x1)**2 + (py - y1)**2
+def calculate_aim_path(start, direction, initial_speed_px=800.0):
+    """
+    Calculates the path of the ball including bounces and friction deceleration.
     
-    t = ((px - x1) * dx + (py - y1) * dy) / (dx*dx + dy*dy)
-    t = max(0, min(1, t))
+    Args:
+        start: (x, y) tuple
+        direction: (dx, dy) normalized vector
+        initial_speed_px: Speed in pixels/second (default ~1.5 m/s)
     
-    cx = x1 + t * dx
-    cy = y1 + t * dy
-    return (px - cx)**2 + (py - cy)**2
-
-def reflect_vector(dx, dy, normal):
-    nx, ny = normal
-    dot = dx * nx + dy * ny
-    return (dx - 2 * dot * nx, dy - 2 * dot * ny)
-
-def ray_segment_intersection(origin, direction, s0, s1):
-    ox, oy = origin
-    dx, dy = direction
-    x1, y1 = s0
-    x2, y2 = s1
-
-    sx, sy = x2 - x1, y2 - y1
-    denom = dx * sy - dy * sx
-    if abs(denom) < 1e-9:
-        return None
-
-    t = ((x1 - ox) * sy - (y1 - oy) * sx) / denom
-    u = ((x1 - ox) * dy - (y1 - oy) * dx) / denom
-
-    if t > 1e-6 and 0 <= u <= 1:
-        return (ox + dx * t, oy + dy * t, t)
-    return None
-
-def ray_circle_intersection(origin, direction, center, radius):
-    ox, oy = origin
-    dx, dy = direction
-    cx, cy = center
-    fx, fy = ox - cx, oy - cy
-    a = dx * dx + dy * dy
-    b = 2 * (fx * dx + fy * dy)
-    c = fx * fx + fy * fy - radius * radius
-    discriminant = b * b - 4 * a * c
-    if discriminant < 0:
-        return None
-    sqrt_disc = np.sqrt(discriminant)
-    t1 = (-b - sqrt_disc) / (2 * a)
-    t2 = (-b + sqrt_disc) / (2 * a)
-    if t1 > 1e-6: return t1
-    if t2 > 1e-6: return t2
-    return None
-
-def calculate_incident_angle(dir_vec, rail_idx):
-    rail = BOUNCE_RAILS[rail_idx]
-    normal = rail.normal
-    inc_x, inc_y = -dir_vec[0], -dir_vec[1]
-    dot_normal = abs(inc_x * normal[0] + inc_y * normal[1])
-    angle_from_normal = math.degrees(math.acos(min(1.0, dot_normal)))
-    angle_from_rail = 90.0 - angle_from_normal
-    return angle_from_rail
-
-def calculate_aim_path(start, direction):
+    Returns:
+        (segments, bounces): List of line segments and bounce events
+    """
     segments = []
     bounces = []
-    pos = start
-    dir_vec = direction
-    last_rail = -1
 
-    for bounce in range(MAX_BOUNCES + 1):
+    pos = list(start)
+    vel = [direction[0] * initial_speed_px, direction[1] * initial_speed_px]
+
+    last_rail = -1
+    dt_step = 1.0 / 60.0 # Simulation time step (60Hz)
+
+    # Safety loop limit to prevent infinite loops (though physics should stop it)
+    max_steps = 1000
+
+    # Trace the path until speed is 0 or we hit max bounces
+    current_bounce = 0
+
+    # Current segment start
+    seg_start = tuple(pos)
+
+    simulating = True
+    steps = 0
+
+    while simulating and steps < max_steps:
+        steps += 1
+
+        # Calculate next position based on velocity
+        next_pos = [pos[0] + vel[0] * dt_step, pos[1] + vel[1] * dt_step]
+
+        # Check for collisions along this small step
+        # Create a ray for this step
+        step_dir = (vel[0], vel[1]) # Direction is velocity
+        step_dist = math.hypot(vel[0], vel[1]) * dt_step
+
+        if step_dist < 0.1: # Stopped
+            break
+
+        norm_dir = (vel[0] / step_dist * step_dist, vel[1] / step_dist * step_dist) # Actually simpler:
+        norm_dir = (vel[0] / math.hypot(vel[0], vel[1]), vel[1] / math.hypot(vel[0], vel[1]))
+
+        # Raycast for collisions
         hit = None
         rail_idx = -1
         best_t = float("inf")
         hit_type = "none"
-        pocket_hit = None
-        pocket_t = float("inf")
 
-        # 0. Check Pocket Zones
+        # 1. Check Pockets
         for pt in POCKET_ENDPOINTS:
-            t = ray_circle_intersection(pos, dir_vec, pt, POCKET_THRESHOLD)
-            if t and t < pocket_t:
-                pocket_hit = (pos[0] + dir_vec[0] * t, pos[1] + dir_vec[1] * t, t)
-                pocket_t = t
+            t = pool_utils.ray_circle_intersection(pos, norm_dir, pt, POCKET_THRESHOLD)
+            if t is not None and t < step_dist and t < best_t:
+                hit = (pos[0] + norm_dir[0] * t, pos[1] + norm_dir[1] * t)
+                best_t = t
+                hit_type = "pocket_zone"
 
-        if pocket_hit:
-            hit = pocket_hit
-            best_t = pocket_t
-            hit_type = "pocket_zone"
-        else:
-            # 1. Check Standard Bounce Rails
+        # 2. Check Standard Bounce Rails
+        if not hit:
             for i, rail in enumerate(BOUNCE_RAILS):
-                if i == last_rail: continue
-                r = ray_segment_intersection(pos, dir_vec, rail.start, rail.end)
-                if r and r[2] < best_t:
+                if i == last_rail: continue # Don't hit the same rail twice immediately
+                r = pool_utils.ray_segment_intersection(pos, norm_dir, rail.start, rail.end)
+                if r and r[2] < step_dist and r[2] < best_t:
                     hit = r
                     rail_idx = i
                     best_t = r[2]
                     hit_type = "bounce"
 
-            # 2. Check Pockets (Non-Bounce)
+        # 3. Check Pocket Lines (Non-Bounce)
+        if not hit:
             for pocket in NON_BOUNCE_RAILS:
-                r = ray_segment_intersection(pos, dir_vec, pocket.start, pocket.end)
-                if r and r[2] < best_t:
+                r = pool_utils.ray_segment_intersection(pos, norm_dir, pocket.start, pocket.end)
+                if r and r[2] < step_dist and r[2] < best_t:
                     hit = r
                     best_t = r[2]
                     hit_type = "pocket"
 
-        if hit is None:
-            # Just extend straight if no hit
-            end = (pos[0] + dir_vec[0] * 3000, pos[1] + dir_vec[1] * 3000)
-            segments.append((pos, end))
-            break
+        if hit:
+            # Collision happened
+            hit_point = (hit[0], hit[1])
+            segments.append((seg_start, hit_point))
+            pos = list(hit_point)
 
-        hit_point = (hit[0], hit[1])
+            if hit_type in ["pocket", "pocket_zone"]:
+                # Visualize entering pocket
+                end_in_pocket = (hit_point[0] + norm_dir[0] * 30, hit_point[1] + norm_dir[1] * 30)
+                segments.append((hit_point, end_in_pocket))
+                simulating = False
 
-        if hit_type == "pocket" or hit_type == "pocket_zone":
-            end_x = hit_point[0] + dir_vec[0] * 30
-            end_y = hit_point[1] + dir_vec[1] * 30
-            segments.append((pos, (end_x, end_y)))
-            break
+            elif hit_type == "bounce":
+                if current_bounce < MAX_BOUNCES:
+                    # Calculate reflection
+                    normal = BOUNCE_RAILS[rail_idx].normal
+                    # Reflect Velocity Vector
+                    vel[0], vel[1] = pool_utils.reflect_vector(vel[0], vel[1], normal)
 
+                    # Log Bounce
+                    inc_angle = pool_utils.calculate_incident_angle(norm_dir, normal)
+                    bounces.append(pool_utils.BounceInfo(point=hit_point, incident_angle=inc_angle, rail_idx=rail_idx))
+
+                    # Nudge position slightly off rail to prevent stuck loop
+                    pos[0] += vel[0] * 0.001
+                    pos[1] += vel[1] * 0.001
+
+                    seg_start = tuple(pos)
+                    last_rail = rail_idx
+                    current_bounce += 1
+                else:
+                    simulating = False
         else:
-            incident_angle = calculate_incident_angle(dir_vec, rail_idx)
-            bounces.append(BounceInfo(point=hit_point, incident_angle=incident_angle, rail_idx=rail_idx))
-            segments.append((pos, hit_point))
+            # No collision, just move
+            pos = next_pos
             
-            if bounce < MAX_BOUNCES:
-                dir_vec = reflect_vector(dir_vec[0], dir_vec[1], BOUNCE_RAILS[rail_idx].normal)
-                pos = (hit_point[0] + dir_vec[0] * 0.5, hit_point[1] + dir_vec[1] * 0.5)
-                last_rail = rail_idx
-            else:
-                break
+            # Apply Friction
+            vel[0], vel[1] = pool_utils.apply_cloth_friction(vel[0], vel[1], dt_step)
+
+            # Check if stopped
+            if math.hypot(vel[0], vel[1]) < 2.0:
+                segments.append((seg_start, tuple(pos)))
+                simulating = False
+
+    if simulating and steps == max_steps:
+        # Just close the last segment
+        segments.append((seg_start, tuple(pos)))
 
     return segments, bounces
 
@@ -406,7 +279,10 @@ def draw_overlay(frame, out, ghostball_center, cueball_center, aim_data, show_ra
 
 def main():
     try:
-        load_rail_config()
+        global RAILS_LIST, BOUNCE_RAILS, NON_BOUNCE_RAILS, POCKET_ENDPOINTS
+        RAILS_LIST, BOUNCE_RAILS, NON_BOUNCE_RAILS, POCKET_ENDPOINTS = pool_utils.load_rail_config(CONFIG_FILE, BALL_RADIUS)
+
+        print(f"Loaded Config: {len(RAILS_LIST)} Standard Rails, {len(NON_BOUNCE_RAILS)} Pockets.")
 
         running = [True]
         show_rails = [True]
@@ -425,7 +301,7 @@ def main():
                     show_rails[0] = not show_rails[0]
                 if key.char in ("l", "L"):
                     print("Reloading config...")
-                    load_rail_config()
+                    RAILS_LIST, BOUNCE_RAILS, NON_BOUNCE_RAILS, POCKET_ENDPOINTS = pool_utils.load_rail_config(CONFIG_FILE, BALL_RADIUS)
                 if key.char in ("m", "M"):
                     aim_mode[0] = 1 - aim_mode[0]
                     mode_name = "WHITE LINE" if aim_mode[0] == 0 else "CUE LINE"
@@ -463,7 +339,7 @@ def main():
                     cv2.resizeWindow(WINDOW_NAME, MONITOR["width"], MONITOR["height"])
                     window_initialized = True
 
-                gb = detect_ghostball(hsv_frame, mask_pink)
+                gb = pool_utils.detect_ball_by_color(hsv_frame, LOWER_PINK, UPPER_PINK, mask_pink)
                 cb = None
                 
                 aim_data = None
@@ -473,17 +349,18 @@ def main():
                     # --- MODE 0: WHITE LINE DETECTION ---
                     # Strictly follows the white pixel overlay
                     if aim_mode[0] == 0:
-                        roi, rect = get_circular_roi(frame, gb, ROI_RADIUS, roi_buffer, mask_circle)
+                        roi, rect = pool_utils.get_circular_roi(frame, gb, ROI_RADIUS, roi_buffer, mask_circle)
                         if roi is not None:
                             direction = detect_aim_direction_fitline(roi, rect, gb, hsv_roi, mask_white)
                             if direction:
+                                # Using physics engine now
                                 segments, bounces = calculate_aim_path((float(gb[0]), float(gb[1])), direction)
                                 aim_data = (segments, bounces)
 
                     # --- MODE 1: CUE LINE (Cueball Path) ---
                     # Line from cueball through ghostball, with bounce physics
                     elif aim_mode[0] == 1:
-                        cb = detect_cueball(hsv_frame, mask_purple)
+                        cb = pool_utils.detect_ball_by_color(hsv_frame, LOWER_PURPLE, UPPER_PURPLE, mask_purple)
                         if cb:
                             dx = gb[0] - cb[0]
                             dy = gb[1] - cb[1]
